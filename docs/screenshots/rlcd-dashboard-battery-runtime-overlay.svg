@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 400 300" role="img" aria-label="PulseSensor RLCD dashboard with battery runtime overlay">
+  <rect width="400" height="300" fill="#f7f7f1"/>
+  <g fill="#111" stroke="#111" font-family="monospace">
+    <text x="14" y="25" font-size="12" font-weight="700">PulseSensor.com</text>
+    <text x="17" y="40" font-size="6">0.4.42-battery-runtime-rlcd</text>
+    <text x="286" y="25" font-size="12" font-weight="700">SEARCH</text>
+    <text x="286" y="40" font-size="6">TOO FLAT</text>
+    <path d="M218 18 C212 10 200 16 207 28 L226 45 L245 28 C252 16 240 10 234 18 C231 22 221 22 218 18Z" fill="none" stroke-width="2"/>
+
+    <rect x="12" y="56" width="376" height="132" fill="none" stroke-width="1"/>
+    <g stroke-dasharray="1 6" stroke-width="1">
+      <line x1="14" y1="58" x2="14" y2="186"/>
+      <line x1="60" y1="58" x2="60" y2="186"/>
+      <line x1="106" y1="58" x2="106" y2="186"/>
+      <line x1="152" y1="58" x2="152" y2="186"/>
+      <line x1="198" y1="58" x2="198" y2="186"/>
+      <line x1="244" y1="58" x2="244" y2="186"/>
+      <line x1="290" y1="58" x2="290" y2="186"/>
+      <line x1="336" y1="58" x2="336" y2="186"/>
+      <line x1="14" y1="90" x2="386" y2="90"/>
+      <line x1="14" y1="122" x2="386" y2="122"/>
+      <line x1="14" y1="154" x2="386" y2="154"/>
+    </g>
+    <line x1="14" y1="102" x2="386" y2="102" stroke-width="2" stroke-dasharray="5 4"/>
+    <polyline fill="none" stroke-width="1.5" points="14,132 22,127 30,138 38,119 46,135 54,130 62,141 70,112 78,136 86,130 94,143 102,118 110,135 118,132 126,139 134,112 142,134 150,129 158,141 166,120 174,133 182,130 190,138 198,119 206,134 214,127 222,142 230,115 238,136 246,131 254,140 262,123 270,136 278,130 286,142 294,119 302,136 310,132 318,139 326,122 334,135 342,130 350,141 358,116 366,137 374,132 386,135"/>
+    <line x1="198" y1="58" x2="198" y2="186" stroke-width="1"/>
+
+    <rect x="14" y="204" width="84" height="78" fill="none" stroke-width="1"/>
+    <text x="18" y="222" font-size="12" font-weight="700">BPM</text>
+    <text x="38" y="262" font-size="24" font-weight="700">82</text>
+
+    <rect x="108" y="204" width="84" height="78" fill="none" stroke-width="1"/>
+    <text x="112" y="222" font-size="12" font-weight="700">IBI</text>
+    <text x="136" y="262" font-size="18" font-weight="700">--</text>
+
+    <rect x="204" y="204" width="182" height="78" fill="none" stroke-width="1"/>
+    <rect x="210" y="211" width="32" height="14" fill="none" stroke-width="1"/>
+    <rect x="242" y="216" width="4" height="5" fill="#111" stroke="none"/>
+    <rect x="213" y="214" width="26" height="8" fill="#111" stroke="none"/>
+    <text x="252" y="222" font-size="12" font-weight="700">BAT 95%</text>
+    <text x="210" y="247" font-size="12" font-weight="700">RUN 8:06</text>
+    <text x="210" y="265" font-size="7" font-weight="700">EST  --:--</text>
+    <text x="210" y="278" font-size="7">LAST 1:34</text>
+  </g>
+</svg>

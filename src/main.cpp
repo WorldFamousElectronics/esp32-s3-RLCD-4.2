@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <Preferences.h>
 #include <esp_arduino_version.h>
 
 // PulseSensorPlayground owns the 500 Hz ESP32 sampler. Keep foreground UI work
@@ -9,7 +10,7 @@
 #include "rlcd_st7305.h"
 
 #ifndef APP_VERSION
-#define APP_VERSION "0.4.41-snappy-lock-rlcd"
+#define APP_VERSION "0.4.42-battery-runtime-rlcd"
 #endif
 
 #ifndef PULSE_PIN
@@ -67,23 +68,33 @@
 
 static constexpr int PIN_BOOT = 0;
 static constexpr int PIN_KEY = 18;
+static constexpr int PIN_BATTERY_ADC = 4;
 static constexpr int HEART_MIN_SIZE = 9;
 static constexpr int HEART_MAX_SIZE = 18;
 static constexpr int LED_PEAK_HOLD_MS = 90;
 static constexpr int LED_FADE_MS = 620;
 static constexpr int DASHBOARD_DRAW_MS = 80;
 static constexpr int WAVEFORM_SAMPLE_MS = 20;
+static constexpr float BATTERY_DIVIDER = 3.0f;
+static constexpr float BATTERY_FULL_VOLTS = 4.20f;
+static constexpr float BATTERY_EMPTY_VOLTS = 3.30f;
+static constexpr int BATTERY_LOG_PERCENT = 10;
+static constexpr unsigned long BATTERY_SAMPLE_MS = 1000;
+static constexpr unsigned long BUTTON_DEBOUNCE_MS = 35;
+static constexpr unsigned long BUTTON_LONG_PRESS_MS = 900;
 
 static constexpr int GRAPH_LEFT = 14;
 static constexpr int GRAPH_TOP = 58;
 static constexpr int GRAPH_WIDTH = 372;
 static constexpr int GRAPH_HEIGHT = 128;
+static constexpr int BATTERY_PANEL_X = 204;
+static constexpr int BATTERY_PANEL_W = 182;
 static constexpr int PANEL_Y = 204;
 static constexpr int PANEL_H = 78;
 static constexpr int BPM_PANEL_X = 14;
-static constexpr int IBI_PANEL_X = 142;
+static constexpr int IBI_PANEL_X = 108;
 static constexpr int SIGNAL_PANEL_X = 270;
-static constexpr int METRIC_PANEL_W = 116;
+static constexpr int METRIC_PANEL_W = 84;
 static constexpr int SIGNAL_PANEL_W = 116;
 static constexpr int LABEL_TEXT_SIZE = 2;
 static constexpr int GRAPH_LABEL_TEXT_SIZE = 2;
@@ -122,6 +133,14 @@ struct BeatDecision {
   bool recovered;
   bool accepted;
   const char* acceptReason;
+};
+
+struct ButtonState {
+  int pin;
+  bool rawPressed;
+  bool stablePressed;
+  unsigned long rawChangedAt;
+  unsigned long pressedAt;
 };
 
 struct PulseSignalState {
@@ -165,17 +184,38 @@ struct DashboardState {
   bool beatPulseActive = false;
   int ledBrightness = 0;
   int lastSignalHarmonyQuality = 0;
-  int waveformY[GRAPH_WIDTH];
+  int waveformSignal[GRAPH_WIDTH];
   uint8_t waveformMarker[GRAPH_WIDTH];
   int waveformWriteX = 0;
   bool waveformBeatMarkerPending = false;
   bool waveformBeatMarkerPendingAccepted = false;
 };
 
+struct BatteryRuntimeState {
+  float batteryVolts = 0.0f;
+  float filteredVolts = 0.0f;
+  int batteryPercent = 0;
+  int runStartPercent = -1;
+  int rawAdc = 0;
+  int adcMilliVolts = 0;
+  bool running = true;
+  bool recordedAtTenPercent = false;
+  uint32_t lastRuntimeMs[2] = {0, 0};
+  bool lastRuntimeValid[2] = {false, false};
+  unsigned long runStartedAt = 0;
+  unsigned long pausedElapsedMs = 0;
+  unsigned long lastSampleMs = 0;
+  char statusText[44] = "battery monitor ready";
+};
+
 RlcdSt7305 display;
 PulseSensorPlayground pulseSensor;
+Preferences batteryPrefs;
 PulseSignalState pulseState;
 DashboardState dashboard;
+BatteryRuntimeState batteryState;
+ButtonState keyButton = {PIN_KEY, false, false, 0, 0};
+ButtonState bootButton = {PIN_BOOT, false, false, 0, 0};
 
 int& currentSignal = pulseState.currentSignal;
 int& displayBPM = pulseState.displayBPM;
@@ -208,6 +248,7 @@ bool& rawDiagnosticsBeatPending = pulseState.rawDiagnosticsBeatPending;
 const char*& rawDiagnosticsBeatAcceptReason = pulseState.rawDiagnosticsBeatAcceptReason;
 
 void setupPulseSensor();
+void setupBatteryRuntime();
 void drawPulseSensorInitErrorScreen();
 void readPulseSensor();
 void printRawSignalDiagnostics();
@@ -253,6 +294,10 @@ void drawWaveformHistory();
 void drawPanels();
 void drawMetricPanel(int x, int y, int w, int h, const char* label, int value, const char* unit, bool valid);
 void drawSignalPanel();
+void drawBatteryRuntimePanel();
+void drawBatteryIcon(int x, int y, int w, int h);
+void drawRuntimeLine(int x, int y, const char* label, uint32_t ms, bool valid);
+void formatCompactTime(uint32_t ms, char* out, size_t outSize);
 void drawQualitySegments(int x, int y);
 void drawAmplitudeMeter(int x, int y, int amplitude);
 void drawBeatHeart(int centerX, int centerY);
@@ -262,7 +307,21 @@ void drawCenteredText(const char* text, int x, int y, int w, int textSize, uint1
 void drawDottedHLine(int x, int y, int w, uint16_t color, int step);
 void drawDottedVLine(int x, int y, int h, uint16_t color, int step);
 void readButtons();
-void cycleDisplayMode();
+void updateButton(ButtonState& button, bool isKey);
+void toggleRuntime();
+void resetCurrentRuntime();
+void clearSavedRuntimes();
+void loadSavedRuntimes();
+void saveRuntimes();
+void recordRuntime(const char* statusText, bool autoLog);
+void sampleBatteryIfDue();
+void sampleBattery();
+float readBatteryVoltage();
+int percentFromVoltage(float volts);
+float voltageForPercent(int percent);
+uint32_t elapsedRuntimeMs();
+bool estimatedRemainingRuntimeMs(uint32_t& remainingMs);
+void formatTime(uint32_t ms, char* out, size_t outSize);
 uint16_t screenBgColor();
 uint16_t textColor();
 uint16_t panelBgColor();
@@ -292,6 +351,7 @@ void setup() {
 
   resetDashboardState();
   setupPulseSensor();
+  setupBatteryRuntime();
   drawDashboardIfDue();
 }
 
@@ -307,6 +367,7 @@ void loop() {
 
   captureWaveformSample();
   readButtons();
+  sampleBatteryIfDue();
   updateBeatPulse();
   drawDashboardIfDue();
   printRawSignalDiagnostics();
@@ -330,6 +391,14 @@ void setupPulseSensor() {
   if (!pulseSensorReady) {
     Serial.println("PulseSensor initialization failed");
   }
+}
+
+void setupBatteryRuntime() {
+  pinMode(PIN_BATTERY_ADC, INPUT);
+  analogSetPinAttenuation(PIN_BATTERY_ADC, ADC_11db);
+  loadSavedRuntimes();
+  batteryState.runStartedAt = millis();
+  sampleBattery();
 }
 
 void drawPulseSensorInitErrorScreen() {
@@ -848,7 +917,7 @@ void captureWaveformSample() {
   if (now - dashboard.lastWaveSample < WAVEFORM_SAMPLE_MS) return;
   dashboard.lastWaveSample = now;
 
-  dashboard.waveformY[dashboard.waveformWriteX] = signalToGraphY(currentSignal);
+  dashboard.waveformSignal[dashboard.waveformWriteX] = constrain(currentSignal, 0, 1023);
   if (dashboard.waveformBeatMarkerPending) {
     dashboard.waveformMarker[dashboard.waveformWriteX] =
         dashboard.waveformBeatMarkerPendingAccepted ? 2 : 1;
@@ -864,9 +933,8 @@ void captureWaveformSample() {
 }
 
 void resetDashboardState() {
-  int centerY = GRAPH_TOP + GRAPH_HEIGHT / 2;
   for (int i = 0; i < GRAPH_WIDTH; i++) {
-    dashboard.waveformY[i] = centerY;
+    dashboard.waveformSignal[i] = currentSignal;
     dashboard.waveformMarker[i] = 0;
   }
   dashboard.waveformWriteX = 0;
@@ -905,7 +973,7 @@ void drawHeader() {
   display.print(APP_VERSION);
 
   drawBoldText(lockedSignal ? "LOCK" : "SEARCH", 286, 10, LABEL_TEXT_SIZE, fg, bg);
-  drawBoldText(displayModeName(), 286, 31, LABEL_TEXT_SIZE, fg, bg);
+  drawBoldText(signalCoachText(), 286, 34, 1, fg, bg);
 
   drawBeatHeart(226, 26);
 }
@@ -914,8 +982,7 @@ void drawGraphFrame() {
   uint16_t fg = textColor();
   uint16_t bg = screenBgColor();
 
-  display.drawRoundRect(GRAPH_LEFT - 2, GRAPH_TOP - 2, GRAPH_WIDTH + 4, GRAPH_HEIGHT + 4, 6, fg);
-  display.drawRoundRect(GRAPH_LEFT - 1, GRAPH_TOP - 1, GRAPH_WIDTH + 2, GRAPH_HEIGHT + 2, 5, fg);
+  display.drawRect(GRAPH_LEFT - 2, GRAPH_TOP - 2, GRAPH_WIDTH + 4, GRAPH_HEIGHT + 4, fg);
 
   for (int x = 0; x <= GRAPH_WIDTH; x += 46) {
     drawDottedVLine(GRAPH_LEFT + x, GRAPH_TOP, GRAPH_HEIGHT, fg, 7);
@@ -925,29 +992,11 @@ void drawGraphFrame() {
   }
 
   int thresholdY = signalToGraphY(activePulseThreshold);
-  for (int x = 0; x < GRAPH_WIDTH; x += 6) {
-    display.drawFastVLine(GRAPH_LEFT + x, thresholdY - 1, 3, fg);
+  for (int x = 0; x < GRAPH_WIDTH; x += 9) {
+    display.drawFastHLine(GRAPH_LEFT + x, thresholdY, 5, fg);
+    display.drawFastHLine(GRAPH_LEFT + x, thresholdY + 1, 5, fg);
   }
 
-  display.setTextColor(fg, bg);
-  drawBoldText("LIVE", GRAPH_LEFT + 8, GRAPH_TOP + 7, GRAPH_LABEL_TEXT_SIZE, fg, bg);
-
-  char thresholdText[12];
-  snprintf(thresholdText, sizeof(thresholdText), "THR%d", activePulseThreshold);
-  int thresholdW = strlen(thresholdText) * 6 * GRAPH_LABEL_TEXT_SIZE;
-  drawBoldText(thresholdText,
-               GRAPH_LEFT + GRAPH_WIDTH - thresholdW - 8,
-               GRAPH_TOP + 7,
-               GRAPH_LABEL_TEXT_SIZE,
-               fg,
-               bg);
-
-  const char* status = signalCoachText();
-  int statusW = strlen(status) * 6 * GRAPH_LABEL_TEXT_SIZE;
-  int statusX = GRAPH_LEFT + GRAPH_WIDTH - statusW - 10;
-  int statusY = GRAPH_TOP + GRAPH_HEIGHT - 22;
-  display.fillRect(statusX - 4, statusY - 2, statusW + 8, 20, bg);
-  drawBoldText(status, statusX, statusY, GRAPH_LABEL_TEXT_SIZE, fg, bg);
 }
 
 void drawWaveformHistory() {
@@ -958,8 +1007,8 @@ void drawWaveformHistory() {
     if (i == dashboard.waveformWriteX) continue;
     int x0 = GRAPH_LEFT + i - 1;
     int x1 = GRAPH_LEFT + i;
-    int y0 = dashboard.waveformY[i - 1];
-    int y1 = dashboard.waveformY[i];
+    int y0 = signalToGraphY(dashboard.waveformSignal[i - 1]);
+    int y1 = signalToGraphY(dashboard.waveformSignal[i]);
     display.drawLine(x0, y0, x1, y1, trace);
     if (lockedSignal) {
       display.drawLine(x0, y0 + 1, x1, y1 + 1, trace);
@@ -970,7 +1019,7 @@ void drawWaveformHistory() {
     uint8_t marker = dashboard.waveformMarker[i];
     if (marker == 0) continue;
     int x = GRAPH_LEFT + i;
-    int y = dashboard.waveformY[i];
+    int y = signalToGraphY(dashboard.waveformSignal[i]);
     if (marker == 2) {
       display.fillCircle(x, y, 5, fg);
     } else {
@@ -983,24 +1032,88 @@ void drawWaveformHistory() {
   display.drawFastVLine(cursorX, GRAPH_TOP + 1, GRAPH_HEIGHT - 2, fg);
 }
 
+void drawBatteryRuntimePanel() {
+  uint16_t fg = textColor();
+  uint16_t bg = panelBgColor();
+  char text[14];
+  int x = BATTERY_PANEL_X;
+  int y = PANEL_Y;
+
+  display.drawRect(x, y, BATTERY_PANEL_W, PANEL_H, fg);
+  display.setTextColor(fg, bg);
+  drawBatteryIcon(x + 6, y + 7, 32, 14);
+  snprintf(text, sizeof(text), "BAT %d%%", batteryState.batteryPercent);
+  drawBoldText(text, x + 48, y + 6, 2, fg, bg);
+
+  char runtime[10];
+  formatCompactTime(elapsedRuntimeMs(), runtime, sizeof(runtime));
+  snprintf(text, sizeof(text), "%s %s", batteryState.running ? "RUN" : "PAU", runtime);
+  drawBoldText(text, x + 6, y + 29, 2, fg, bg);
+
+  uint32_t remainingMs = 0;
+  bool remainingValid = estimatedRemainingRuntimeMs(remainingMs);
+  if (remainingValid) {
+    formatCompactTime(remainingMs, runtime, sizeof(runtime));
+  } else {
+    snprintf(runtime, sizeof(runtime), "--:--");
+  }
+  snprintf(text, sizeof(text), "EST  %s", runtime);
+  drawBoldText(text, x + 6, y + 53, 1, fg, bg);
+
+  if (batteryState.lastRuntimeValid[0]) {
+    formatCompactTime(batteryState.lastRuntimeMs[0], runtime, sizeof(runtime));
+  } else {
+    snprintf(runtime, sizeof(runtime), "--:--");
+  }
+  snprintf(text, sizeof(text), "LAST %s", runtime);
+  display.setTextSize(1);
+  display.setTextColor(fg, bg);
+  display.setCursor(x + 6, y + 66);
+  display.print(text);
+}
+
+void drawBatteryIcon(int x, int y, int w, int h) {
+  uint16_t fg = textColor();
+  uint16_t bg = panelBgColor();
+  display.drawRect(x, y, w, h, fg);
+  display.fillRect(x + w, y + h / 3, 4, h / 3, fg);
+
+  int fillW = map(constrain(batteryState.batteryPercent, 0, 100), 0, 100, 0, w - 6);
+  if (fillW > 0) {
+    display.fillRect(x + 3, y + 3, fillW, h - 6, fg);
+  }
+  for (int i = 1; i < 4; i++) {
+    int sx = x + i * (w - 6) / 4;
+    display.drawFastVLine(sx, y + 3, h - 6, fillW > sx - x ? bg : fg);
+  }
+}
+
+void drawRuntimeLine(int x, int y, const char* label, uint32_t ms, bool valid) {
+  char runtime[14] = "--:--:--";
+  if (valid) {
+    formatTime(ms, runtime, sizeof(runtime));
+  }
+  display.setTextSize(1);
+  display.setTextColor(textColor(), panelBgColor());
+  display.setCursor(x, y);
+  display.print(label);
+  display.print(" ");
+  display.print(runtime);
+}
+
 void drawPanels() {
   drawMetricPanel(BPM_PANEL_X, PANEL_Y, METRIC_PANEL_W, PANEL_H, "BPM", displayBPM, "", lockedSignal);
   drawMetricPanel(IBI_PANEL_X, PANEL_Y, METRIC_PANEL_W, PANEL_H, "IBI", displayIBI, "ms", lockedSignal);
-  drawSignalPanel();
+  drawBatteryRuntimePanel();
 }
 
 void drawMetricPanel(int x, int y, int w, int h, const char* label, int value, const char* unit, bool valid) {
   uint16_t fg = textColor();
   uint16_t bg = panelBgColor();
-  display.fillRoundRect(x, y, w, h, 6, bg);
-  display.drawRoundRect(x, y, w, h, 6, valid ? signalLockColor() : signalSearchColor());
-  display.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 5, valid ? signalLockColor() : signalSearchColor());
-  if (!valid) {
-    display.drawRoundRect(x + 6, y + 6, w - 12, h - 12, 4, inactiveColor());
-  }
 
+  display.drawRect(x, y, w, h, fg);
   display.setTextColor(fg, bg);
-  drawBoldText(label, x + 10, y + 8, LABEL_TEXT_SIZE, fg, bg);
+  drawBoldText(label, x + 4, y + 5, LABEL_TEXT_SIZE, fg, bg);
 
   char valueText[8];
   if (valid) {
@@ -1009,8 +1122,8 @@ void drawMetricPanel(int x, int y, int w, int h, const char* label, int value, c
     snprintf(valueText, sizeof(valueText), "--");
   }
 
-  int valueSize = strcmp(label, "IBI") == 0 ? 4 : 5;
-  int valueY = strcmp(label, "IBI") == 0 ? y + 34 : y + 28;
+  int valueSize = strcmp(label, "IBI") == 0 ? 3 : 4;
+  int valueY = strcmp(label, "IBI") == 0 ? y + 38 : y + 34;
   int valueW = strlen(valueText) * 6 * valueSize;
   int valueX = x + max(7, (w - valueW) / 2);
   drawBoldText(valueText, valueX, valueY, valueSize, fg, bg);
@@ -1023,21 +1136,13 @@ void drawMetricPanel(int x, int y, int w, int h, const char* label, int value, c
 void drawSignalPanel() {
   uint16_t fg = textColor();
   uint16_t bg = panelBgColor();
-  display.fillRoundRect(SIGNAL_PANEL_X, PANEL_Y, SIGNAL_PANEL_W, PANEL_H, 6, bg);
-  display.drawRoundRect(SIGNAL_PANEL_X, PANEL_Y, SIGNAL_PANEL_W, PANEL_H, 6,
-                        lockedSignal ? signalLockColor() : signalSearchColor());
-  display.drawRoundRect(SIGNAL_PANEL_X + 1, PANEL_Y + 1, SIGNAL_PANEL_W - 2, PANEL_H - 2, 5,
-                        lockedSignal ? signalLockColor() : signalSearchColor());
-  if (!lockedSignal) {
-    display.drawRoundRect(SIGNAL_PANEL_X + 6, PANEL_Y + 6, SIGNAL_PANEL_W - 12, PANEL_H - 12, 4, inactiveColor());
-  }
 
   display.setTextColor(fg, bg);
   char signalLabel[12];
   snprintf(signalLabel, sizeof(signalLabel), "SIG GP%d", PULSE_PIN);
-  drawBoldText(signalLabel, SIGNAL_PANEL_X + 8, PANEL_Y + 8, LABEL_TEXT_SIZE, fg, bg);
-  drawQualitySegments(SIGNAL_PANEL_X + 10, PANEL_Y + 34);
-  drawAmplitudeMeter(SIGNAL_PANEL_X + 10, PANEL_Y + 58, pulseAmplitude);
+  drawBoldText(signalLabel, SIGNAL_PANEL_X + 4, PANEL_Y + 5, LABEL_TEXT_SIZE, fg, bg);
+  drawQualitySegments(SIGNAL_PANEL_X + 6, PANEL_Y + 33);
+  drawAmplitudeMeter(SIGNAL_PANEL_X + 6, PANEL_Y + 58, pulseAmplitude);
 }
 
 void drawQualitySegments(int x, int y) {
@@ -1120,22 +1225,257 @@ void drawDottedVLine(int x, int y, int h, uint16_t color, int step) {
 }
 
 void readButtons() {
-  static bool keyWasPressed = false;
-  static unsigned long lastKeyChange = 0;
-
-  bool keyPressed = digitalRead(PIN_KEY) == LOW;
-  unsigned long now = millis();
-  if (keyPressed && !keyWasPressed && now - lastKeyChange > 180) {
-    cycleDisplayMode();
-    lastKeyChange = now;
-  }
-  keyWasPressed = keyPressed;
+  updateButton(keyButton, true);
+  updateButton(bootButton, false);
 }
 
-void cycleDisplayMode() {
-  dashboard.displayMode =
-      dashboard.displayMode == DISPLAY_MONO_LIGHT ? DISPLAY_MONO_DARK : DISPLAY_MONO_LIGHT;
+void updateButton(ButtonState& button, bool isKey) {
+  unsigned long now = millis();
+  bool raw = digitalRead(button.pin) == LOW;
+
+  if (raw != button.rawPressed) {
+    button.rawPressed = raw;
+    button.rawChangedAt = now;
+  }
+
+  if (now - button.rawChangedAt < BUTTON_DEBOUNCE_MS || raw == button.stablePressed) {
+    return;
+  }
+
+  button.stablePressed = raw;
+  if (button.stablePressed) {
+    button.pressedAt = now;
+    return;
+  }
+
+  unsigned long held = now - button.pressedAt;
+  if (isKey) {
+    if (held >= BUTTON_LONG_PRESS_MS) {
+      resetCurrentRuntime();
+    } else {
+      toggleRuntime();
+    }
+  } else {
+    if (held >= BUTTON_LONG_PRESS_MS) {
+      clearSavedRuntimes();
+    } else {
+      recordRuntime("runtime saved manually", false);
+    }
+  }
+}
+
+void toggleRuntime() {
+  if (batteryState.running) {
+    batteryState.pausedElapsedMs = elapsedRuntimeMs();
+    batteryState.running = false;
+    snprintf(batteryState.statusText, sizeof(batteryState.statusText), "runtime paused");
+  } else {
+    batteryState.runStartedAt = millis();
+    batteryState.running = true;
+    snprintf(batteryState.statusText, sizeof(batteryState.statusText), "runtime running");
+  }
   dashboard.needsRedraw = true;
+}
+
+void resetCurrentRuntime() {
+  batteryState.pausedElapsedMs = 0;
+  batteryState.runStartedAt = millis();
+  batteryState.runStartPercent = batteryState.batteryPercent;
+  batteryState.recordedAtTenPercent = batteryState.batteryPercent <= BATTERY_LOG_PERCENT;
+  snprintf(batteryState.statusText, sizeof(batteryState.statusText), "runtime reset");
+  dashboard.needsRedraw = true;
+}
+
+void clearSavedRuntimes() {
+  batteryState.lastRuntimeMs[0] = 0;
+  batteryState.lastRuntimeMs[1] = 0;
+  batteryState.lastRuntimeValid[0] = false;
+  batteryState.lastRuntimeValid[1] = false;
+  saveRuntimes();
+  snprintf(batteryState.statusText, sizeof(batteryState.statusText), "saved runtimes cleared");
+  dashboard.needsRedraw = true;
+}
+
+void loadSavedRuntimes() {
+  batteryPrefs.begin("battmon", true);
+  batteryState.lastRuntimeMs[0] = batteryPrefs.getUInt("rt0", 0);
+  batteryState.lastRuntimeMs[1] = batteryPrefs.getUInt("rt1", 0);
+  batteryState.lastRuntimeValid[0] = batteryPrefs.getBool("v0", false);
+  batteryState.lastRuntimeValid[1] = batteryPrefs.getBool("v1", false);
+  batteryPrefs.end();
+}
+
+void saveRuntimes() {
+  batteryPrefs.begin("battmon", false);
+  batteryPrefs.putUInt("rt0", batteryState.lastRuntimeMs[0]);
+  batteryPrefs.putUInt("rt1", batteryState.lastRuntimeMs[1]);
+  batteryPrefs.putBool("v0", batteryState.lastRuntimeValid[0]);
+  batteryPrefs.putBool("v1", batteryState.lastRuntimeValid[1]);
+  batteryPrefs.end();
+}
+
+void recordRuntime(const char* statusText, bool autoLog) {
+  batteryState.lastRuntimeMs[1] = batteryState.lastRuntimeMs[0];
+  batteryState.lastRuntimeValid[1] = batteryState.lastRuntimeValid[0];
+  batteryState.lastRuntimeMs[0] = elapsedRuntimeMs();
+  batteryState.lastRuntimeValid[0] = true;
+  if (autoLog || batteryState.batteryPercent <= BATTERY_LOG_PERCENT) {
+    batteryState.recordedAtTenPercent = true;
+  }
+  saveRuntimes();
+  snprintf(batteryState.statusText, sizeof(batteryState.statusText), "%s", statusText);
+  dashboard.needsRedraw = true;
+  Serial.printf("battery_runtime_saved ms=%lu auto=%d voltage=%.3f percent=%d\n",
+                static_cast<unsigned long>(batteryState.lastRuntimeMs[0]),
+                autoLog ? 1 : 0,
+                batteryState.filteredVolts,
+                batteryState.batteryPercent);
+}
+
+void sampleBatteryIfDue() {
+  unsigned long now = millis();
+  if (now - batteryState.lastSampleMs < BATTERY_SAMPLE_MS) return;
+  batteryState.lastSampleMs = now;
+  sampleBattery();
+}
+
+void sampleBattery() {
+  float measured = readBatteryVoltage();
+  batteryState.batteryVolts = measured;
+  if (batteryState.filteredVolts <= 0.1f) {
+    batteryState.filteredVolts = measured;
+  } else {
+    batteryState.filteredVolts = batteryState.filteredVolts * 0.82f + measured * 0.18f;
+  }
+
+  batteryState.batteryPercent = percentFromVoltage(batteryState.filteredVolts);
+  if (batteryState.runStartPercent < 0) {
+    batteryState.runStartPercent = batteryState.batteryPercent;
+  }
+  if (!batteryState.recordedAtTenPercent &&
+      batteryState.running &&
+      batteryState.batteryPercent <= BATTERY_LOG_PERCENT) {
+    recordRuntime("10% reached - runtime saved", true);
+  } else if (batteryState.batteryPercent > BATTERY_LOG_PERCENT + 5) {
+    batteryState.recordedAtTenPercent = false;
+  }
+
+  if (batteryState.batteryPercent <= BATTERY_LOG_PERCENT) {
+    snprintf(batteryState.statusText, sizeof(batteryState.statusText), "low battery");
+  } else if (!batteryState.running) {
+    snprintf(batteryState.statusText, sizeof(batteryState.statusText), "runtime paused");
+  } else {
+    snprintf(batteryState.statusText, sizeof(batteryState.statusText), "runtime running");
+  }
+
+  dashboard.needsRedraw = true;
+}
+
+float readBatteryVoltage() {
+  long rawSum = 0;
+  long mvSum = 0;
+  static constexpr int SAMPLE_COUNT = 8;
+
+  for (int i = 0; i < SAMPLE_COUNT; i++) {
+    rawSum += analogRead(PIN_BATTERY_ADC);
+    mvSum += analogReadMilliVolts(PIN_BATTERY_ADC);
+    delay(1);
+  }
+
+  batteryState.rawAdc = rawSum / SAMPLE_COUNT;
+  batteryState.adcMilliVolts = mvSum / SAMPLE_COUNT;
+  return (batteryState.adcMilliVolts / 1000.0f) * BATTERY_DIVIDER;
+}
+
+int percentFromVoltage(float volts) {
+  if (volts <= BATTERY_EMPTY_VOLTS) return 0;
+  if (volts >= BATTERY_FULL_VOLTS) return 100;
+
+  struct Point {
+    float volts;
+    int percent;
+  };
+  static const Point curve[] = {
+      {3.30f, 0}, {3.45f, 10}, {3.55f, 20}, {3.65f, 35},
+      {3.75f, 50}, {3.85f, 65}, {3.95f, 80}, {4.10f, 95}, {4.20f, 100}};
+
+  for (size_t i = 1; i < sizeof(curve) / sizeof(curve[0]); i++) {
+    if (volts <= curve[i].volts) {
+      float span = curve[i].volts - curve[i - 1].volts;
+      float f = (volts - curve[i - 1].volts) / span;
+      return curve[i - 1].percent +
+             static_cast<int>((curve[i].percent - curve[i - 1].percent) * f + 0.5f);
+    }
+  }
+  return 100;
+}
+
+float voltageForPercent(int percent) {
+  if (percent <= 0) return BATTERY_EMPTY_VOLTS;
+  if (percent >= 100) return BATTERY_FULL_VOLTS;
+  if (percent <= 10) return 3.30f + (3.45f - 3.30f) * percent / 10.0f;
+  if (percent <= 20) return 3.45f + (3.55f - 3.45f) * (percent - 10) / 10.0f;
+  if (percent <= 35) return 3.55f + (3.65f - 3.55f) * (percent - 20) / 15.0f;
+  if (percent <= 50) return 3.65f + (3.75f - 3.65f) * (percent - 35) / 15.0f;
+  if (percent <= 65) return 3.75f + (3.85f - 3.75f) * (percent - 50) / 15.0f;
+  if (percent <= 80) return 3.85f + (3.95f - 3.85f) * (percent - 65) / 15.0f;
+  if (percent <= 95) return 3.95f + (4.10f - 3.95f) * (percent - 80) / 15.0f;
+  return 4.10f + (4.20f - 4.10f) * (percent - 95) / 5.0f;
+}
+
+uint32_t elapsedRuntimeMs() {
+  if (!batteryState.running) return batteryState.pausedElapsedMs;
+  return batteryState.pausedElapsedMs + (millis() - batteryState.runStartedAt);
+}
+
+bool estimatedRemainingRuntimeMs(uint32_t& remainingMs) {
+  remainingMs = 0;
+  if (batteryState.batteryPercent <= BATTERY_LOG_PERCENT) {
+    return true;
+  }
+
+  uint32_t elapsed = elapsedRuntimeMs();
+  int consumedPercent = batteryState.runStartPercent - batteryState.batteryPercent;
+  int remainingPercent = batteryState.batteryPercent - BATTERY_LOG_PERCENT;
+  if (batteryState.runStartPercent > BATTERY_LOG_PERCENT &&
+      consumedPercent >= 2 &&
+      elapsed >= 60000UL) {
+    uint64_t estimate = (static_cast<uint64_t>(elapsed) * remainingPercent) / consumedPercent;
+    remainingMs = estimate > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(estimate);
+    return true;
+  }
+
+  if (batteryState.lastRuntimeValid[0] && batteryState.lastRuntimeMs[0] > elapsed) {
+    remainingMs = batteryState.lastRuntimeMs[0] - elapsed;
+    return true;
+  }
+
+  return false;
+}
+
+void formatTime(uint32_t ms, char* out, size_t outSize) {
+  uint32_t h = ms / 3600000UL;
+  uint32_t m = (ms / 60000UL) % 60UL;
+  uint32_t s = (ms / 1000UL) % 60UL;
+  snprintf(out, outSize, "%02lu:%02lu:%02lu",
+           static_cast<unsigned long>(h),
+           static_cast<unsigned long>(m),
+           static_cast<unsigned long>(s));
+}
+
+void formatCompactTime(uint32_t ms, char* out, size_t outSize) {
+  uint32_t h = ms / 3600000UL;
+  uint32_t m = (ms / 60000UL) % 60UL;
+  uint32_t s = (ms / 1000UL) % 60UL;
+  if (h > 0) {
+    snprintf(out, outSize, "%lu:%02lu",
+             static_cast<unsigned long>(h),
+             static_cast<unsigned long>(m));
+  } else {
+    snprintf(out, outSize, "%lu:%02lu",
+             static_cast<unsigned long>(m),
+             static_cast<unsigned long>(s));
+  }
 }
 
 uint16_t screenBgColor() {
@@ -1210,12 +1550,18 @@ void maybePrintSerialStatus() {
   if (RAW_SIGNAL_DIAGNOSTICS) return;
   if (millis() - lastSerialPrint < 500) return;
   lastSerialPrint = millis();
-  Serial.printf("signal=%d amp=%d bpm=%d ibi=%d locked=%d quality=%d p2p=%d range=%d clip=%d qStreak=%d badStreak=%d accept=%s drop=%s mode=%s\n",
+  Serial.printf("signal=%d amp=%d bpm=%d ibi=%d locked=%d quality=%d p2p=%d range=%d clip=%d qStreak=%d badStreak=%d accept=%s drop=%s mode=%s batt=%.3fV pct=%d run=%lums saved0=%d saved1=%d battStatus=\"%s\"\n",
                 currentSignal, pulseAmplitude, displayBPM, displayIBI,
                 lockedSignal ? 1 : 0, signalQuality, peakToPeakScore,
                 maxSignal - minSignal, clippedSampleScore,
                 qualifiedBeatStreak, unqualifiedBeatStreak,
                 lastBeatAcceptReason,
                 lastLockDropReason,
-                displayModeName());
+                displayModeName(),
+                batteryState.filteredVolts,
+                batteryState.batteryPercent,
+                static_cast<unsigned long>(elapsedRuntimeMs()),
+                batteryState.lastRuntimeValid[0] ? 1 : 0,
+                batteryState.lastRuntimeValid[1] ? 1 : 0,
+                batteryState.statusText);
 }
